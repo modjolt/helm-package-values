@@ -84,7 +84,7 @@ To go back, use your ordinary `helm` again. Packages made with this one work wit
 | macOS | Native. | 2026-12-17, on a Mac. Code: Helm v4.3.3, mod tree `82729efa9c5834718bc7cd17c4dbb8dfb29bdb67`. Evidence: `package-values/images/helm-package.gif` in that tree. Checks: `values-in-package`, `same-as-install`, `null-in-package` and `plain-package`. |
 | Linux | The app can run on Linux. | Not recorded. |
 
-Needs Go 1.27 or newer. The download at the top needs neither Go nor ModJolt.
+No Node.js requirement. Needs Go 1.27 or newer. The download at the top needs neither Go nor ModJolt.
 
 ## Licence
 
