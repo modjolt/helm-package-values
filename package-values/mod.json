@@ -1,0 +1,119 @@
+{
+  "apexMod": 2,
+  "minEngine": "0.1.0",
+  "madeWith": "0.4.0-rc.6",
+  "id": "package-values",
+  "title": "helm package accepts --values and --set, like install and upgrade, and keeps…",
+  "app": "helm/helm",
+  "upstream": "https://github.com/helm/helm",
+  "base": {
+    "ref": "v4.3.3",
+    "sha": "cd79a8946f4c14b5c153fe988f14d0b2fe32f11c"
+  },
+  "requires": [],
+  "checks": [
+    {
+      "name": "values-in-package",
+      "run": "node \"$MODJOLT_CHECKS/values-in-package.mjs\""
+    },
+    {
+      "name": "same-as-install",
+      "run": "node \"$MODJOLT_CHECKS/same-as-install.mjs\""
+    },
+    {
+      "name": "plain-package",
+      "run": "node \"$MODJOLT_CHECKS/plain-package.mjs\""
+    },
+    {
+      "name": "null-in-package",
+      "run": "node \"$MODJOLT_CHECKS/null-in-package.mjs\""
+    }
+  ],
+  "files": [
+    "pkg/action/package.go",
+    "pkg/action/package_values.go",
+    "pkg/action/package_values_test.go",
+    "pkg/action/testdata/charts/values-package/Chart.yaml",
+    "pkg/action/testdata/charts/values-package/values.yaml",
+    "pkg/cmd/package.go",
+    "pkg/cmd/package_test.go"
+  ],
+  "guards": [
+    "plain-package"
+  ],
+  "evidence": {
+    "state": "verified",
+    "proven": [
+      "values-in-package",
+      "same-as-install",
+      "null-in-package"
+    ],
+    "guards": [
+      "plain-package"
+    ],
+    "on": {
+      "version": "v4.3.3",
+      "commit": "cd79a8946f4c14b5c153fe988f14d0b2fe32f11c",
+      "os": "darwin-arm64",
+      "osVersion": "27.3",
+      "date": "2026-12-17"
+    },
+    "record": {
+      "status": "verified",
+      "state": "verified",
+      "ref": "v4.3.3",
+      "commit": "cd79a8946f4c14b5c153fe988f14d0b2fe32f11c",
+      "content": "3234001d7cf3e647e72132afab8b539bc0e023d3417c065ac76bd98a3e0564f9",
+      "refKind": "tag",
+      "env": {
+        "os": "darwin",
+        "arch": "arm64",
+        "where": "host",
+        "osVersion": "27.3"
+      },
+      "checks": [
+        {
+          "name": "values-in-package",
+          "role": "proof",
+          "result": "pass"
+        },
+        {
+          "name": "same-as-install",
+          "role": "proof",
+          "result": "pass"
+        },
+        {
+          "name": "plain-package",
+          "role": "guard",
+          "result": "pass"
+        },
+        {
+          "name": "null-in-package",
+          "role": "proof",
+          "result": "pass"
+        }
+      ],
+      "date": "2026-12-17",
+      "exact": true
+    }
+  },
+  "setup": {
+    "install": "go mod download",
+    "test": "go test ./...",
+    "build": "go build -o \"$MODJOLT_BUILD/\" ./...",
+    "hints": [
+      "checks should run the built program from \"$MODJOLT_BUILD/<name>\" instead of building it themselves"
+    ]
+  },
+  "hash": "3234001d7cf3e647e72132afab8b539bc0e023d3417c065ac76bd98a3e0564f9",
+  "listing": {
+    "description": "helm package accepts --values and --set, like install and upgrade, and keeps…, for helm/helm v4.3.3. Community mod. Not reviewed by ModJolt. Runs on macOS. Linux not recorded.",
+    "topics": [
+      "vibe-modding",
+      "modjolt-mod",
+      "helm-mod",
+      "helm",
+      "go"
+    ]
+  }
+}

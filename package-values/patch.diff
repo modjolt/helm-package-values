@@ -1,0 +1,756 @@
+diff --git a/pkg/action/package.go b/pkg/action/package.go
+index d3a5645585e05f513be4244ea9b3e2b494fb3ec4..c56f3c67a47c8a3b7679f4a6fcabab614cfe3aa0 100644
+--- a/pkg/action/package.go
++++ b/pkg/action/package.go
+@@ -74,7 +74,9 @@ func NewPackage() *Package {
+ }
+ 
+ // Run executes 'helm package' against the given chart and returns the path to the packaged chart.
+-func (p *Package) Run(path string, _ map[string]any) (string, error) {
++//
++// The given values become a part of the values.yaml of the packaged chart.
++func (p *Package) Run(path string, vals map[string]any) (string, error) {
+ 	chrt, err := loader.LoadDir(path)
+ 	if err != nil {
+ 		return "", err
+@@ -107,6 +109,10 @@ func (p *Package) Run(path string, _ map[string]any) (string, error) {
+ 		ch.Metadata.AppVersion = p.AppVersion
+ 	}
+ 
++	if err := setChartValues(ch, vals); err != nil {
++		return "", err
++	}
++
+ 	if p.SourceDateEpoch != nil {
+ 		ch.StampModTimes(*p.SourceDateEpoch)
+ 	}
+diff --git a/pkg/action/package_values.go b/pkg/action/package_values.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..9bea69607d9c2c29feb21ac220cf35881ed889e0
+--- /dev/null
++++ b/pkg/action/package_values.go
+@@ -0,0 +1,485 @@
++/*
++Copyright The Helm Authors.
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package action
++
++import (
++	"bytes"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"log/slog"
++	"slices"
++	"strings"
++
++	yamlv3 "go.yaml.in/yaml/v3"
++	"sigs.k8s.io/yaml"
++
++	"helm.sh/helm/v4/pkg/chart/common"
++	"helm.sh/helm/v4/pkg/chart/common/util"
++	chart "helm.sh/helm/v4/pkg/chart/v2"
++	"helm.sh/helm/v4/pkg/chart/v2/loader"
++	chartutil "helm.sh/helm/v4/pkg/chart/v2/util"
++)
++
++// setChartValues makes vals a part of the chart's own values.yaml, so that the
++// packaged chart behaves like the original one installed with vals.
++//
++// Only the lines of the values that change are rewritten. Comments, blank lines
++// and the order of the keys stay as they are.
++func setChartValues(ch *chart.Chart, vals map[string]any) error {
++	if len(vals) == 0 {
++		return nil
++	}
++
++	var file *common.File
++	for _, f := range ch.Raw {
++		if f.Name == chartutil.ValuesfileName {
++			file = f
++		}
++	}
++	if file == nil {
++		file = &common.File{Name: chartutil.ValuesfileName, ModTime: ch.ModTime}
++		ch.Raw = append(ch.Raw, file)
++	}
++
++	current, err := loader.LoadValues(bytes.NewReader(file.Data))
++	if err != nil {
++		return fmt.Errorf("cannot load %s: %w", chartutil.ValuesfileName, err)
++	}
++
++	if err := checkNulls(ch, vals); err != nil {
++		return err
++	}
++	want := make(map[string]any, len(current)+len(vals))
++	for k, v := range current {
++		want[k] = v
++	}
++	for k, v := range vals {
++		mergePackageValue(want, k, v)
++	}
++
++	data, err := editValues(file.Data, current, want)
++	if err != nil {
++		// Valid, but not in a form that can be edited line by line, such as a
++		// value with an anchor that is used in another place.
++		slog.Warn("values.yaml was written again without its comments", "chart", ch.Name(), slog.Any("reason", err))
++		if data, err = yaml.Marshal(want); err != nil {
++			return err
++		}
++	}
++	file.Data = data
++	ch.Values = want
++	return nil
++}
++
++// checkNulls returns an error for a null that would remove a default of a
++// dependency. "helm install" can do that, but the values.yaml of a chart cannot:
++// Helm ignores nulls in it.
++func checkNulls(ch *chart.Chart, vals map[string]any) error {
++	names := map[string][]string{}
++	for _, d := range ch.Metadata.Dependencies {
++		if d != nil && d.Alias != "" {
++			names[d.Name] = append(names[d.Name], d.Alias)
++		}
++	}
++	for _, dep := range ch.Dependencies() {
++		defaults, err := util.CoalesceValues(dep, map[string]any{})
++		if err != nil {
++			return err
++		}
++		for _, name := range append(names[dep.Name()], dep.Name()) {
++			if val, ok := vals[name]; ok {
++				if err := checkNull(name, val, map[string]any(defaults)); err != nil {
++					return err
++				}
++			}
++		}
++		if err := checkNull(common.GlobalKey, vals[common.GlobalKey], defaults[common.GlobalKey]); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++func checkNull(path string, val, def any) error {
++	if val == nil && def != nil && path != common.GlobalKey {
++		return fmt.Errorf("cannot package %s=null: it is a default of a dependency, and a chart cannot remove it", path)
++	}
++	m, isMap := val.(map[string]any)
++	defaults, wasMap := def.(map[string]any)
++	if !isMap || !wasMap {
++		return nil
++	}
++	for k, v := range m {
++		if err := checkNull(path+"."+k, v, defaults[k]); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++// mergePackageValue sets one value in dst: a null removes it, maps are merged,
++// everything else is replaced.
++func mergePackageValue(dst map[string]any, key string, val any) {
++	old, exists := dst[key]
++	if val == nil {
++		delete(dst, key)
++		return
++	}
++	src, ok := val.(map[string]any)
++	if !ok {
++		dst[key] = val
++		return
++	}
++	merged := map[string]any{}
++	if oldMap, ok := old.(map[string]any); exists && ok {
++		for k, v := range oldMap {
++			merged[k] = v
++		}
++	}
++	for k, v := range src {
++		mergePackageValue(merged, k, v)
++	}
++	dst[key] = merged
++}
++
++// sameValues compares values as they look after a round trip through a file.
++func sameValues(a, b any) bool {
++	x, errA := json.Marshal(a)
++	y, errB := json.Marshal(b)
++	return errA == nil && errB == nil && bytes.Equal(x, y)
++}
++
++// lineEdit replaces the lines [start, end) by others.
++type lineEdit struct {
++	start, end int
++	lines      []string
++}
++
++type valuesEditor struct {
++	lines []string
++	edits []lineEdit
++	// quoteText writes text of more than one line in quotes, not as a block.
++	quoteText bool
++}
++
++// editValues returns the text of a values file that contains old, changed to contain want.
++func editValues(data []byte, old, want map[string]any) ([]byte, error) {
++	var err error
++	// Text of more than one line is written as a block. When an indented comment
++	// comes after it, that comment would become a part of the text, and the
++	// second try writes such text in quotes.
++	for _, quoteText := range []bool{false, true} {
++		out, got := data, old
++		// Changing a value with an anchor also changes the places that use the
++		// anchor. The next round writes the values of those places.
++		for range 3 {
++			if out, err = editValuesOnce(out, got, want, quoteText); err != nil {
++				break
++			}
++			if got, err = loader.LoadValues(bytes.NewReader(out)); err != nil {
++				break
++			}
++			if sameValues(got, want) {
++				return out, nil
++			}
++			err = errors.New("the edited file does not have the expected values")
++		}
++	}
++	return nil, err
++}
++
++func editValuesOnce(data []byte, old, want map[string]any, quoteText bool) ([]byte, error) {
++	text := string(data)
++	crlf := strings.Contains(text, "\r\n")
++	text = strings.ReplaceAll(text, "\r\n", "\n")
++
++	var doc yamlv3.Node
++	if err := yamlv3.Unmarshal([]byte(text), &doc); err != nil {
++		return nil, err
++	}
++	e := &valuesEditor{lines: strings.Split(strings.TrimSuffix(text, "\n"), "\n"), quoteText: quoteText}
++
++	var root *yamlv3.Node
++	if len(doc.Content) > 0 {
++		root = doc.Content[0]
++	}
++	switch {
++	case root == nil || root.Kind == yamlv3.ScalarNode && root.Tag == "!!null" && root.Value == "":
++		// Nothing but comments, or nothing at all.
++		lines, err := e.blockLines(want, 0)
++		if err != nil {
++			return nil, err
++		}
++		if text == "" {
++			e.lines = nil
++		}
++		e.lines = append(e.lines, lines...)
++	case root.Kind != yamlv3.MappingNode:
++		return nil, errors.New("the file is not a map")
++	case root.Style&yamlv3.FlowStyle != 0:
++		lines, err := e.blockLines(want, 0)
++		if err != nil {
++			return nil, err
++		}
++		start := root.Line - 1
++		e.edits = append(e.edits, lineEdit{start, e.contentEnd(start, len(e.lines), false), lines})
++	default:
++		if err := e.editMap(root, old, want, len(e.lines)); err != nil {
++			return nil, err
++		}
++	}
++
++	// From the last line to the first, so that line numbers stay right. At the
++	// same line the outer map comes first, which puts the inner one above it.
++	slices.Reverse(e.edits)
++	slices.SortStableFunc(e.edits, func(a, b lineEdit) int { return b.start - a.start })
++	for _, ed := range e.edits {
++		e.lines = slices.Replace(e.lines, ed.start, ed.end, ed.lines...)
++	}
++
++	text = strings.Join(e.lines, "\n") + "\n"
++	if crlf {
++		text = strings.ReplaceAll(text, "\n", "\r\n")
++	}
++	return []byte(text), nil
++}
++
++// editMap changes a block style map whose lines end before limit.
++func (e *valuesEditor) editMap(m *yamlv3.Node, old, want map[string]any, limit int) error {
++	seen := map[string]bool{}
++	// Not the position of the map: with an anchor, that is the one of the anchor.
++	indent := m.Content[0].Column - 1
++	end := m.Content[0].Line
++	for i := 0; i+1 < len(m.Content); i += 2 {
++		key, val := m.Content[i], m.Content[i+1]
++		start, next := key.Line-1, limit
++		if i+2 < len(m.Content) {
++			next = m.Content[i+2].Line - 1
++		}
++		literal := val.Kind == yamlv3.ScalarNode && val.Style&(yamlv3.LiteralStyle|yamlv3.FoldedStyle) != 0
++		stop := e.contentEnd(start, next, literal)
++		end = max(end, stop)
++		if key.Tag == "!!merge" {
++			continue
++		}
++		seen[key.Value] = true
++
++		v, ok := want[key.Value]
++		if !ok {
++			for start > 0 && strings.HasPrefix(e.lines[start-1], strings.Repeat(" ", indent)+"#") {
++				start--
++			}
++			e.edits = append(e.edits, lineEdit{start, stop, nil})
++			continue
++		}
++		if sameValues(old[key.Value], v) {
++			continue
++		}
++		child, isMap := v.(map[string]any)
++		oldChild, wasMap := old[key.Value].(map[string]any)
++		if isMap && wasMap && len(child) > 0 && val.Kind == yamlv3.MappingNode && val.Style&yamlv3.FlowStyle == 0 {
++			if err := e.editMap(val, oldChild, child, stop); err != nil {
++				return err
++			}
++			continue
++		}
++		lines, err := e.entryLines(key, val, v)
++		if err != nil {
++			return err
++		}
++		e.edits = append(e.edits, lineEdit{start, stop, lines})
++	}
++
++	added := map[string]any{}
++	for k, v := range want {
++		// A key can have its value already through a "<<" merge.
++		if before, ok := old[k]; !seen[k] && (!ok || !sameValues(before, v)) {
++			added[k] = v
++		}
++	}
++	if len(added) == 0 {
++		return nil
++	}
++	lines, err := e.blockLines(added, indent)
++	if err != nil {
++		return err
++	}
++	e.edits = append(e.edits, lineEdit{end, end, lines})
++	return nil
++}
++
++// entryLines writes "key: value" again, with the key and the comment of its line as they were.
++func (e *valuesEditor) entryLines(key, val *yamlv3.Node, v any) ([]string, error) {
++	line := []rune(e.lines[key.Line-1])
++	at := key.Column - 1
++	if key.Style&(yamlv3.SingleQuotedStyle|yamlv3.DoubleQuotedStyle) != 0 {
++		quote := line[at]
++		at++
++		for at < len(line) && line[at] != quote {
++			at++
++		}
++	} else {
++		at += len([]rune(key.Value))
++	}
++	for at < len(line) && line[at] != ':' {
++		at++
++	}
++	if at >= len(line) {
++		return nil, fmt.Errorf("line %d: no value found for %q", key.Line, key.Value)
++	}
++	head, rest := string(line[:at+1]), string(line[at+1:])
++	comment := ""
++	if i := commentStart(rest); i >= 0 {
++		before := rest[:i]
++		comment = before[len(strings.TrimRight(before, " \t")):] + rest[i:]
++		if strings.TrimSpace(before) == "" {
++			comment = " " + rest[i:]
++		}
++	}
++
++	if val.Anchor != "" {
++		head += " &" + val.Anchor
++	}
++
++	switch t := v.(type) {
++	case map[string]any:
++		if len(t) > 0 {
++			lines, err := e.blockLines(v, key.Column+1)
++			return append([]string{head + comment}, lines...), err
++		}
++	case []any:
++		if len(t) > 0 {
++			lines, err := e.blockLines(v, key.Column+1)
++			return append([]string{head + comment}, lines...), err
++		}
++	case string:
++		if strings.ContainsAny(t, "\r\n") {
++			break
++		}
++		switch {
++		case val.Style&yamlv3.DoubleQuotedStyle != 0:
++			var b bytes.Buffer
++			enc := json.NewEncoder(&b)
++			enc.SetEscapeHTML(false)
++			if err := enc.Encode(t); err != nil {
++				return nil, err
++			}
++			return []string{head + " " + strings.TrimSpace(b.String()) + comment}, nil
++		case val.Style&yamlv3.SingleQuotedStyle != 0:
++			return []string{head + " '" + strings.ReplaceAll(t, "'", "''") + "'" + comment}, nil
++		}
++	}
++	lines, err := e.marshal(v)
++	if err != nil {
++		return nil, err
++	}
++	for i := 1; i < len(lines); i++ {
++		if lines[i] != "" {
++			lines[i] = strings.Repeat(" ", key.Column-1) + lines[i]
++		}
++	}
++	lines[0] = head + " " + lines[0] + comment
++	return lines, nil
++}
++
++// contentEnd returns the line after the last one that belongs to the value that
++// starts at start. Comments and blank lines after a value are not a part of it.
++func (e *valuesEditor) contentEnd(start, limit int, literal bool) int {
++	indent := len(e.lines[start]) - len(strings.TrimLeft(e.lines[start], " "))
++	end := start + 1
++	for i := start + 1; i < limit; i++ {
++		text := strings.TrimLeft(e.lines[i], " ")
++		if text == "" {
++			continue
++		}
++		if strings.HasPrefix(text, "#") && (!literal || len(e.lines[i])-len(text) <= indent) {
++			continue
++		}
++		end = i + 1
++	}
++	return end
++}
++
++// commentStart returns where the comment of a line starts, or -1.
++func commentStart(s string) int {
++	var quote, prev byte = 0, ' '
++	for i := 0; i < len(s); i++ {
++		c := s[i]
++		switch {
++		case quote == '"' && c == '\\':
++			i++
++		case quote != 0:
++			if c == quote {
++				quote = 0
++			}
++		case (c == '"' || c == '\'') && strings.IndexByte(" \t[{,:", prev) >= 0:
++			quote = c
++		case c == '#' && (prev == ' ' || prev == '\t'):
++			return i
++		}
++		prev = c
++	}
++	return -1
++}
++
++// blockLines writes a value as lines that start at a column.
++func (e *valuesEditor) blockLines(v any, indent int) ([]string, error) {
++	if m, ok := v.(map[string]any); ok && len(m) == 0 {
++		return nil, nil
++	}
++	lines, err := e.marshal(v)
++	if err != nil {
++		return nil, err
++	}
++	for i, l := range lines {
++		if l != "" {
++			lines[i] = strings.Repeat(" ", indent) + l
++		}
++	}
++	return lines, nil
++}
++
++func (e *valuesEditor) marshal(v any) ([]string, error) {
++	out, err := yaml.Marshal(v)
++	if err != nil {
++		return nil, err
++	}
++	if e.quoteText {
++		var doc yamlv3.Node
++		if err := yamlv3.Unmarshal(out, &doc); err != nil {
++			return nil, err
++		}
++		quoteBlocks(&doc)
++		var b bytes.Buffer
++		enc := yamlv3.NewEncoder(&b)
++		enc.SetIndent(2)
++		if err := enc.Encode(&doc); err != nil {
++			return nil, err
++		}
++		out = b.Bytes()
++	}
++	return strings.Split(strings.TrimSuffix(string(out), "\n"), "\n"), nil
++}
++
++func quoteBlocks(n *yamlv3.Node) {
++	if n.Style&(yamlv3.LiteralStyle|yamlv3.FoldedStyle) != 0 {
++		n.Style = yamlv3.DoubleQuotedStyle
++	}
++	for _, c := range n.Content {
++		quoteBlocks(c)
++	}
++}
+diff --git a/pkg/action/package_values_test.go b/pkg/action/package_values_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..a7edcd4a6c235ce449c7067bf4efe404a7862122
+--- /dev/null
++++ b/pkg/action/package_values_test.go
+@@ -0,0 +1,158 @@
++/*
++Copyright The Helm Authors.
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package action
++
++import (
++	"bytes"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++
++	"helm.sh/helm/v4/pkg/chart/common"
++	chart "helm.sh/helm/v4/pkg/chart/v2"
++	"helm.sh/helm/v4/pkg/chart/v2/loader"
++)
++
++func TestSetChartValues(t *testing.T) {
++	tests := []struct {
++		name   string
++		values string
++		vals   map[string]any
++		want   string
++	}{
++		{
++			name:   "keeps comments, blank lines, order and quotes",
++			values: "# Main\nreplicas: 1  # how many\n\nimage:\n    # where\n    repository: nginx\n    tag: \"\" # empty: appVersion\n\n# last\nname: 'x'\n",
++			vals:   map[string]any{"replicas": int64(3), "name": "it's", "image": map[string]any{"tag": "1.4.2"}},
++			want:   "# Main\nreplicas: 3  # how many\n\nimage:\n    # where\n    repository: nginx\n    tag: \"1.4.2\" # empty: appVersion\n\n# last\nname: 'it''s'\n",
++		},
++		{
++			name:   "fills empty maps, lists and values",
++			values: "resources: {}  # none\n  # limits:\n  #   cpu: 100m\ntags: []\nempty:\nnoted: # later\n",
++			vals: map[string]any{
++				"resources": map[string]any{"limits": map[string]any{"cpu": "200m"}},
++				"tags":      []any{"a", "b"}, "empty": "x", "noted": true,
++			},
++			want: "resources:  # none\n  limits:\n    cpu: 200m\n  # limits:\n  #   cpu: 100m\ntags:\n  - a\n  - b\nempty: x\nnoted: true # later\n",
++		},
++		{
++			name:   "adds new keys after the last key of their map",
++			values: "a:\n  b: 1\n  # c: 2\n\nz: 1\n",
++			vals:   map[string]any{"a": map[string]any{"c": int64(2)}, "new": map[string]any{"deep": true}},
++			want:   "a:\n  b: 1\n  c: 2\n  # c: 2\n\nz: 1\nnew:\n  deep: true\n",
++		},
++		{
++			name:   "keeps the type of the value",
++			values: "a: 1\nb: x\n",
++			vals:   map[string]any{"a": "0123", "b": "yes", "c": float64(1234567)},
++			want:   "a: \"0123\"\nb: \"yes\"\nc: 1234567\n",
++		},
++		{
++			name:   "replaces a list and a block of text",
++			values: "list:\n- a\n# about b\n- b\ntext: |\n  one\n  # not a comment\nend: 1\n",
++			vals:   map[string]any{"list": []any{"c"}, "text": "two"},
++			want:   "list:\n  - c\ntext: two\nend: 1\n",
++		},
++		{
++			name:   "null removes a value together with its own comment",
++			values: "a: 1\n\n# the port\nport: 80\nservice:\n  only: 1\n",
++			vals:   map[string]any{"port": nil, "service": map[string]any{"only": nil}},
++			want:   "a: 1\n\nservice: {}\n",
++		},
++		{
++			name:   "an anchor changes only the value that was given",
++			values: "a: &tag 1\nb: *tag\n",
++			vals:   map[string]any{"a": int64(2)},
++			want:   "a: &tag 2\nb: 1\n",
++		},
++		{
++			name:   "text of more lines before an indented comment",
++			values: "a: {}\n    # example: 1\n",
++			vals:   map[string]any{"a": map[string]any{"t": "x\ny\n"}},
++			want:   "a:\n  t: \"x\\ny\\n\"\n    # example: 1\n",
++		},
++		{name: "a file with only comments", values: "# nothing\n", vals: map[string]any{"a": "x"}, want: "# nothing\na: x\n"},
++		{name: "an empty map", values: "# nothing\n{}\n", vals: map[string]any{"a": "x"}, want: "# nothing\na: x\n"},
++		{name: "an empty file", values: "", vals: map[string]any{"a": "x"}, want: "a: x\n"},
++		{name: "Windows line ends", values: "a: 1\r\n# c\r\nb: 1\r\n", vals: map[string]any{"a": int64(2)}, want: "a: 2\r\n# c\r\nb: 1\r\n"},
++		{name: "no values", values: "a:   1\n", vals: map[string]any{}, want: "a:   1\n"},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			ch := &chart.Chart{
++				Metadata: &chart.Metadata{Name: "test"},
++				Raw:      []*common.File{{Name: "values.yaml", Data: []byte(tt.values)}},
++			}
++			require.NoError(t, setChartValues(ch, tt.vals))
++			assert.Equal(t, tt.want, string(ch.Raw[0].Data))
++		})
++	}
++}
++
++func TestSetChartValuesNullOfDependency(t *testing.T) {
++	load := func() *chart.Chart {
++		dep := &chart.Chart{
++			Metadata: &chart.Metadata{Name: "original"},
++			Values:   map[string]any{"port": 80, "global": map[string]any{"zone": "a"}},
++		}
++		ch := &chart.Chart{
++			Metadata: &chart.Metadata{Name: "test", Dependencies: []*chart.Dependency{{Name: "original", Alias: "sub"}}},
++			Raw:      []*common.File{{Name: "values.yaml", Data: []byte("sub:\n  own: 1\n  other: 2\n")}},
++		}
++		ch.SetDependencies(dep)
++		return ch
++	}
++
++	// A chart cannot remove these, so they must not be left out silently.
++	for _, vals := range []map[string]any{
++		{"sub": map[string]any{"port": nil}},
++		{"original": map[string]any{"port": nil}},
++		{"sub": nil},
++		{"global": map[string]any{"zone": nil}},
++	} {
++		require.ErrorContains(t, setChartValues(load(), vals), "default of a dependency", "%v", vals)
++	}
++
++	ch := load()
++	require.NoError(t, setChartValues(ch, map[string]any{"sub": map[string]any{"own": nil, "port": int64(81)}}))
++	assert.Equal(t, "sub:\n  other: 2\n  port: 81\n", string(ch.Raw[0].Data))
++}
++
++func TestRunWithValues(t *testing.T) {
++	src := filepath.Join("testdata", "charts", "values-package")
++	before, err := os.ReadFile(filepath.Join(src, "values.yaml"))
++	require.NoError(t, err)
++
++	client := NewPackage()
++	client.Destination = t.TempDir()
++	name, err := client.Run(src, map[string]any{"image": map[string]any{"tag": "1.4.2"}})
++	require.NoError(t, err)
++
++	ch, err := loader.LoadFile(name)
++	require.NoError(t, err)
++	assert.Equal(t, map[string]any{"repository": "nginx", "tag": "1.4.2"}, ch.Values["image"])
++	for _, f := range ch.Raw {
++		if f.Name == "values.yaml" {
++			assert.Equal(t, string(bytes.Replace(before, []byte(`tag: ""`), []byte(`tag: "1.4.2"`), 1)), string(f.Data))
++		}
++	}
++	after, err := os.ReadFile(filepath.Join(src, "values.yaml"))
++	require.NoError(t, err)
++	assert.Equal(t, string(before), string(after), "the chart directory must not change")
++}
+diff --git a/pkg/action/testdata/charts/values-package/Chart.yaml b/pkg/action/testdata/charts/values-package/Chart.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..cbcdd7ae6858b801cebe13344d2e686d88154da2
+--- /dev/null
++++ b/pkg/action/testdata/charts/values-package/Chart.yaml
+@@ -0,0 +1,3 @@
++apiVersion: v2
++name: values-package
++version: 0.1.0
+diff --git a/pkg/action/testdata/charts/values-package/values.yaml b/pkg/action/testdata/charts/values-package/values.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..e63dbdd3d3ecae4ec982f54a88c2e0b72ae73fb7
+--- /dev/null
++++ b/pkg/action/testdata/charts/values-package/values.yaml
+@@ -0,0 +1,5 @@
++# The image to run.
++image:
++  repository: nginx
++  # Defaults to the appVersion.
++  tag: ""
+diff --git a/pkg/cmd/package.go b/pkg/cmd/package.go
+index f6ed0e024aa8ed0e2af1986e9b6c20af3e2d52de..3bb405d8bd1d61efdf6bd60c9dfb81e41a73a1cf 100644
+--- a/pkg/cmd/package.go
++++ b/pkg/cmd/package.go
+@@ -38,6 +38,12 @@ Chart.yaml file) and then package that directory.
+ 
+ Versioned chart archives are used by Helm package repositories.
+ 
++To change default values of the chart in the archive, use the '--values' flag
++or one of the '--set' flags, in the same way as for 'helm install'. The files in
++the chart directory are not changed, and values.yaml keeps its comments.
++
++  $ helm package ./mychart --set image.tag=1.4.2 --app-version 1.4.2
++
+ To sign a chart, use the '--sign' flag. In most cases, you should also
+ provide '--keyring path/to/secret/keys' and '--key keyname'.
+ 
+@@ -125,6 +131,7 @@ func newPackageCmd(out io.Writer) *cobra.Command {
+ 	}
+ 
+ 	f := cmd.Flags()
++	addValueOptionsFlags(f, valueOpts)
+ 	f.BoolVar(&client.Sign, "sign", false, "use a PGP private key to sign this package")
+ 	f.StringVar(&client.Key, "key", "", "name of the key to use when signing. Used if --sign is true")
+ 	f.StringVar(&client.Keyring, "keyring", defaultKeyring(), "location of a public keyring")
+diff --git a/pkg/cmd/package_test.go b/pkg/cmd/package_test.go
+index b5d0171c344fd39763439def74b0d3ddbe363bb9..7fce9673bf5fd70a5f783c7bbc10e4c4a0687521 100644
+--- a/pkg/cmd/package_test.go
++++ b/pkg/cmd/package_test.go
+@@ -162,6 +162,25 @@ func TestPackage(t *testing.T) {
+ 	}
+ }
+ 
++func TestPackageValues(t *testing.T) {
++	dir := t.TempDir()
++	extra := filepath.Join(dir, "extra.yaml")
++	require.NoError(t, os.WriteFile(extra, []byte("Name: from-file\nadded: 1\n"), 0o600))
++
++	cmd := fmt.Sprintf("package testdata/testcharts/alpine --destination=%s -f %s --set Name=from-set --set-string build=0123", dir, extra)
++	_, _, err := executeActionCommand(cmd)
++	require.NoError(t, err)
++
++	ch, err := loader.Load(filepath.Join(dir, "alpine-0.1.0.tgz"))
++	require.NoError(t, err)
++	assert.Equal(t, "from-set", ch.Values["Name"])
++	assert.Equal(t, "0123", ch.Values["build"])
++	assert.EqualValues(t, 1, ch.Values["added"])
++
++	_, _, err = executeActionCommand("package testdata/testcharts/alpine --destination=" + dir + " -f missing.yaml")
++	require.Error(t, err)
++}
++
+ func TestSetAppVersion(t *testing.T) {
+ 	var ch *chart.Chart
+ 	expectedAppVersion := "app-version-foo"
