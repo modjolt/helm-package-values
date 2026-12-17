@@ -1,0 +1,87 @@
+# Builds the downloads from Helm's source and the patch in this repository, runs Helm's tests, tries the result on
+# Linux, Windows and macOS, and only then makes the release. Started by a tag, or by hand to build and try without a release.
+name: release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: mod, persist-credentials: false }
+      - name: Get Helm's source, v4.3.3, by commit
+        run: |
+          git init -q app
+          git -C app fetch -q --depth 1 https://github.com/helm/helm.git cd79a8946f4c14b5c153fe988f14d0b2fe32f11c
+          git -C app checkout -q FETCH_HEAD
+          test "$(git -C app rev-parse HEAD)" = cd79a8946f4c14b5c153fe988f14d0b2fe32f11c
+      - run: git -C app apply "$PWD/mod/package-values/patch.diff"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: { go-version: '1.27', cache: false }
+      - name: Helm's own tests and the tests of the mod
+        run: cd app && go test ./...
+      - name: Build
+        run: |
+          mkdir dist && cd app
+          V=helm.sh/helm/v4/internal/version
+          for t in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            os=${t%/*} arch=${t#*/} exe=helm; [ $os = windows ] && exe=helm.exe
+            rm -rf out && mkdir out
+            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -o out/$exe -ldflags "-w -s -X $V.version=v4.3.3 -X $V.metadata=modjolt.1 -X $V.gitCommit=cd79a8946f4c14b5c153fe988f14d0b2fe32f11c -X $V.gitTreeState=dirty" ./cmd/helm
+            cp LICENSE out/LICENSE
+            tar -C out -czf ../dist/helm-$os-$arch.tar.gz $exe LICENSE
+          done
+          cd ../dist && sha256sum *.tar.gz | tee SHA256SUMS.txt
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: github.ref_type == 'tag'
+        with: { subject-path: 'dist/*.tar.gz' }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: dist, path: dist }
+  try:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, file: linux-amd64 }
+          - { os: ubuntu-24.04-arm, file: linux-arm64 }
+          - { os: macos-15-intel, file: darwin-amd64 }
+          - { os: windows-2025, file: windows-amd64 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run: { shell: bash }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: dist, path: dist }
+      - run: |
+          tar xzf dist/helm-${{ matrix.file }}.tar.gz
+          ./helm version | grep -F 'v4.3.3+modjolt.1'
+      - name: The mod's own checks
+        run: for c in values-in-package same-as-install null-in-package plain-package; do node package-values/checks/$c.mjs; done
+        env:
+          HELM_BIN: ${{ github.workspace }}/${{ runner.os == 'Windows' && 'helm.exe' || 'helm' }}
+  release:
+    if: github.ref_type == 'tag'
+    needs: try
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: dist, path: dist }
+      - run: gh release create "$TAG" dist/* --verify-tag --title "Helm 4.3.3 with values for helm package" --notes-file build/release-notes.md
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
