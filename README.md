@@ -29,7 +29,7 @@ curl -fsSL https://github.com/modjolt/helm-package-values/releases/download/v1/h
 
 Then use it as `./helm package`. [All downloads](https://github.com/modjolt/helm-package-values/releases/latest): Linux, macOS and Windows, each for Intel and ARM.
 
-**Asked for in** [helm #3141](https://github.com/helm/helm/issues/3141).
+**Asked for in** [helm #3141](https://github.com/helm/helm/issues/3141) ([our answer](https://github.com/helm/helm/issues/3141#issuecomment-7822095586)).
 
 ## Install
 
