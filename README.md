@@ -13,7 +13,7 @@ Put the image tag into the chart while you package it: `helm package` takes `--s
 helm package ./mychart --version 1.4.2 --set image.tag=1.4.2
 ```
 
-[150 people asked for this](https://github.com/helm/helm/issues/3141), and the request has been open since November 2017 (counted on 2026-12-17).
+[150 people asked for this](https://github.com/helm/helm/issues/3141) between November 2017 and December 2026. On 18 December 2026 the Helm maintainers [closed the request as not planned](https://github.com/helm/helm/issues/3141#issuecomment-7830676765): they would rather not look after a comment-keeping YAML editor inside Helm, and may look again if a shared mechanism for it appears. Until then, this mod is the way to have it.
 
 **Get it.** One file, next to the Helm you have. On Linux, in a CI job for example:
 
